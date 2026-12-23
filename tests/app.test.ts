@@ -196,6 +196,262 @@ test("forwards an amount above the custodial limit to the wallet", async () => {
   expect(response.json()).toEqual({ pr: "lnbc1test", routes: [] });
 });
 
+const LNURL_FORWARD_TYPE = 32768 + 691;
+
+function customMessage(fromPubkey: string, body: unknown) {
+  return lnrpc.CustomMessage.encode({
+    peer: Buffer.from(fromPubkey, "hex"),
+    type: LNURL_FORWARD_TYPE,
+    data: Buffer.from(typeof body === "string" ? body : JSON.stringify(body)),
+  }).finish();
+}
+
+/** Starts a request that is forwarded to alice and returns what was sent to her. */
+async function startForwardedRequest(url: string) {
+  const lndApiMock = jest.requireMock("../src/utils/lnd-api") as { sendCustomMessage: jest.Mock };
+  const callsBefore = lndApiMock.sendCustomMessage.mock.calls.length;
+  const pending = app.inject({ method: "GET", url }).then((response) => response);
+  const start = Date.now();
+  while (
+    lndApiMock.sendCustomMessage.mock.calls.length === callsBefore &&
+    Date.now() - start < 2000
+  ) {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  const forwarded = JSON.parse(lndApiMock.sendCustomMessage.mock.calls.at(-1)![3]);
+  return { pending, forwarded };
+}
+
+test("ignores custom messages from peers that were not asked anything", async () => {
+  const lndApiMock = jest.requireMock("../src/utils/lnd-api") as {
+    __customMessagesStream: NodeJS.EventEmitter;
+  };
+  const alicePubkey = "02".repeat(33);
+  const strangerPubkey = "03".repeat(33);
+  const { pending, forwarded } = await startForwardedRequest("/.well-known/lnurlp/alice");
+
+  const errorSpy = jest.spyOn(console, "error").mockImplementation(() => undefined);
+  const logSpy = jest.spyOn(console, "log").mockImplementation(() => undefined);
+  const parseSpy = jest.spyOn(JSON, "parse");
+  // A stranger answers alice's request, and sends something that isn't JSON.
+  lndApiMock.__customMessagesStream.emit(
+    "data",
+    customMessage(strangerPubkey, {
+      id: forwarded.id,
+      request: "LNURLPAY_REQUEST1_RESPONSE",
+      data: { tag: "payRequest", note: "x".repeat(60_000) },
+    }),
+  );
+  lndApiMock.__customMessagesStream.emit("data", customMessage(strangerPubkey, "not json"));
+  await new Promise((resolve) => setTimeout(resolve, 20));
+
+  // Neither parsed nor logged.
+  expect(parseSpy).not.toHaveBeenCalled();
+  expect(errorSpy).not.toHaveBeenCalled();
+  expect(logSpy).not.toHaveBeenCalled();
+  parseSpy.mockRestore();
+  errorSpy.mockRestore();
+  logSpy.mockRestore();
+
+  // The request is still open for alice's own answer.
+  lndApiMock.__customMessagesStream.emit(
+    "data",
+    customMessage(alicePubkey, {
+      id: forwarded.id,
+      request: "LNURLPAY_REQUEST1_RESPONSE",
+      data: { tag: "payRequest" },
+    }),
+  );
+  const response = await pending;
+  expect(response.json()).toMatchObject({ tag: "payRequest" });
+});
+
+test("passes on a wallet's answer only when it is an object", async () => {
+  const lndApiMock = jest.requireMock("../src/utils/lnd-api") as {
+    __customMessagesStream: NodeJS.EventEmitter;
+  };
+  const { pending, forwarded } = await startForwardedRequest(
+    "/lightning-address/alice/send?amount=1000",
+  );
+
+  const errorSpy = jest.spyOn(console, "error").mockImplementation(() => undefined);
+  lndApiMock.__customMessagesStream.emit(
+    "data",
+    customMessage("02".repeat(33), {
+      id: forwarded.id,
+      request: "LNURLPAY_REQUEST2_RESPONSE",
+      data: "<html><script>alert(1)</script></html>",
+    }),
+  );
+  const response = await pending;
+  errorSpy.mockRestore();
+
+  expect(response.headers["content-type"]).toContain("application/json");
+  expect(response.json()).toEqual({
+    status: "ERROR",
+    reason: "It's not possible to pay alice@example.com at this time.",
+  });
+});
+
+test("limits how many requests wait for one wallet", async () => {
+  const lndApiMock = jest.requireMock("../src/utils/lnd-api") as {
+    sendCustomMessage: jest.Mock;
+    __customMessagesStream: NodeJS.EventEmitter;
+  };
+  const waiting = [];
+  for (let i = 0; i < 10; i++) {
+    waiting.push(await startForwardedRequest("/lightning-address/alice/send?amount=1000"));
+  }
+
+  const callsBefore = lndApiMock.sendCustomMessage.mock.calls.length;
+  const refused = await app.inject({
+    method: "GET",
+    url: "/lightning-address/alice/send?amount=1000",
+  });
+  expect(refused.statusCode).toBe(429);
+  expect(refused.json()).toMatchObject({ status: "ERROR" });
+  // Nothing was sent to the wallet for it.
+  expect(lndApiMock.sendCustomMessage.mock.calls.length).toBe(callsBefore);
+
+  for (const { pending, forwarded } of waiting) {
+    lndApiMock.__customMessagesStream.emit(
+      "data",
+      customMessage("02".repeat(33), {
+        id: forwarded.id,
+        request: "LNURLPAY_REQUEST2_RESPONSE",
+        data: { pr: "lnbc1test", routes: [] },
+      }),
+    );
+    expect((await pending).json()).toEqual({ pr: "lnbc1test", routes: [] });
+  }
+});
+
+test("answers with an LNURL error when the wallet can't be reached", async () => {
+  const lndApiMock = jest.requireMock("../src/utils/lnd-api") as { sendCustomMessage: jest.Mock };
+  lndApiMock.sendCustomMessage.mockImplementationOnce(async () => {
+    throw new Error("5 NOT_FOUND: peer is not connected");
+  });
+  const errorSpy = jest.spyOn(console, "error").mockImplementation(() => undefined);
+  const response = await app.inject({ method: "GET", url: "/.well-known/lnurlp/alice" });
+  errorSpy.mockRestore();
+
+  expect(response.statusCode).toBe(200);
+  expect(response.json()).toEqual({
+    status: "ERROR",
+    reason: "It's not possible to pay alice@example.com at this time.",
+  });
+});
+
+test("keeps lnd's error text out of the answer", async () => {
+  const lndApiMock = jest.requireMock("../src/utils/lnd-api") as { checkPeerConnected: jest.Mock };
+  lndApiMock.checkPeerConnected.mockImplementationOnce(async () => {
+    const error: any = new Error(
+      "8 RESOURCE_EXHAUSTED: Received message larger than max (5242880 vs 4194304)",
+    );
+    error.code = 8;
+    throw error;
+  });
+  const errorSpy = jest.spyOn(console, "error").mockImplementation(() => undefined);
+  const response = await app.inject({ method: "GET", url: "/.well-known/lnurlp/alice" });
+  expect(errorSpy).toHaveBeenCalled();
+  errorSpy.mockRestore();
+
+  expect(response.statusCode).toBe(500);
+  expect(response.json()).toEqual({ status: "ERROR", reason: "Internal error." });
+});
+
+test("survives an error on the custom message stream", async () => {
+  const lndApiMock = jest.requireMock("../src/utils/lnd-api") as {
+    __customMessagesStream: NodeJS.EventEmitter;
+  };
+  const errorSpy = jest.spyOn(console, "error").mockImplementation(() => undefined);
+  // Without a listener this throws and, in production, ends the process.
+  expect(() =>
+    lndApiMock.__customMessagesStream.emit("error", new Error("14 UNAVAILABLE")),
+  ).not.toThrow();
+  errorSpy.mockRestore();
+});
+
+test("refuses a signed request with non-ASCII characters", async () => {
+  const response = await app.inject({
+    method: "POST",
+    url: "/user/get-user",
+    payload: {
+      // "\u0161" has the same low byte as "a".
+      message: JSON.stringify({
+        nonce: "\u0161bc",
+        endpoint: "/user/get-user",
+        timestamp: Math.floor(Date.now() / 1000),
+        data: {},
+      }),
+      signature: "valid-signature",
+    },
+  });
+
+  expect(response.statusCode).toBe(400);
+  expect(response.json()).toMatchObject({ status: "ERROR", reason: "Invalid request." });
+});
+
+test("a request dated ahead can't be used again while it is still valid", async () => {
+  const base = Math.floor(Date.now() / 1000) * 1000;
+  const payload = {
+    message: JSON.stringify({
+      nonce: "dated-ahead",
+      endpoint: "/user/get-user",
+      timestamp: base / 1000 + 30,
+      data: {},
+    }),
+    signature: "valid-signature",
+  };
+  const nowSpy = jest.spyOn(Date, "now");
+
+  nowSpy.mockReturnValue(base);
+  const first = await app.inject({ method: "POST", url: "/user/get-user", payload });
+  // The last moment the timestamp is still accepted.
+  nowSpy.mockReturnValue(base + 60_999);
+  const again = await app.inject({ method: "POST", url: "/user/get-user", payload });
+  nowSpy.mockRestore();
+
+  expect(first.statusCode).toBe(200);
+  expect(again.statusCode).toBe(400);
+  expect(again.json()).toMatchObject({ reason: "Request has already been used." });
+});
+
+test("refuses to register a reserved alias", async () => {
+  const lndApiMock = jest.requireMock("../src/utils/lnd-api") as { verifyMessage: unknown };
+  const verifySpy = jest
+    .spyOn(lndApiMock as any, "verifyMessage")
+    .mockImplementation(async () =>
+      lnrpc.VerifyMessageResponse.create({ valid: true, pubkey: "03".repeat(33) }),
+    );
+
+  const register = (name: string) =>
+    app.inject({
+      method: "POST",
+      url: "/user/register",
+      payload: {
+        message: JSON.stringify({
+          nonce: `register-${name}`,
+          endpoint: "/user/register",
+          timestamp: Math.floor(Date.now() / 1000),
+          data: { name },
+        }),
+        signature: "valid-signature",
+      },
+    });
+
+  for (const name of ["support", "Admin", "blixt"]) {
+    const response = await register(name);
+    expect(response.statusCode).toBe(400);
+    expect(response.json().reason).toContain("reserved");
+  }
+
+  const allowed = await register("carol");
+  verifySpy.mockRestore();
+  expect(allowed.statusCode).toBe(200);
+  expect(allowed.json()).toMatchObject({ status: "OK", user: { alias: "carol" } });
+});
+
 test("atomically prevents a pubkey from registering twice", async () => {
   const db = await getDb();
   expect(await createUser(db, { alias: "bob", pubkey: "02".repeat(33) })).toBe(false);

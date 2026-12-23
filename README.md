@@ -51,6 +51,33 @@ lncli bakemacaroon \
 
 Keep the Fastify listener on loopback and terminate HTTPS at the reverse proxy. The server trusts forwarded client IPs only from loopback proxies so rate limiting remains per client.
 
+Names that could pass for the service itself (`admin`, `support`, `blixt`...) can't be registered. Add your own with `reservedAliases` in the configuration.
+
+### Custodial mode
+
+With `disableCustodial: false`, Lightning Box takes payments for wallets that are offline and pays them out through LNURL-withdraw. It then holds other people's money, and needs more of lnd:
+
+```sh
+lncli bakemacaroon \
+  uri:/lnrpc.Lightning/GetInfo \
+  uri:/lnrpc.Lightning/ListPeers \
+  uri:/lnrpc.Lightning/ListChannels \
+  uri:/lnrpc.Lightning/VerifyMessage \
+  uri:/lnrpc.Lightning/SendCustomMessage \
+  uri:/lnrpc.Lightning/SubscribeCustomMessages \
+  uri:/lnrpc.Lightning/AddInvoice \
+  uri:/lnrpc.Lightning/SubscribeInvoices \
+  uri:/lnrpc.Lightning/DecodePayReq \
+  uri:/lnrpc.Lightning/SendPaymentSync \
+  uri:/routerrpc.Router/TrackPaymentV2 \
+  --save_to /secure/path/lightning-box.macaroon
+```
+
+- A withdrawal sets the user's payments aside before it is paid, and only lnd's final outcome for that payment frees them or marks them as paid out. While lnd can't tell (the payment is in flight, or lnd is down), the user can't withdraw again.
+- Withdrawals pay no routing fee by default, so they only succeed over a route without fees, such as a direct channel to the wallet. `withdrawalMaxFeePercent` allows a fee. The withdrawer supplies the invoice and its route hints, so they can collect whatever fee is allowed, on every withdrawal.
+- Withdrawal codes are created with `scripts/create-withdrawal-code.js`. Whoever has a code can withdraw the user's balance: use long random codes and serve them over HTTPS only.
+- Lightning Box remembers the last settled invoice it has handled. Payments that settle while it or lnd is down are credited when the connection is back.
+
 # Test
 
 To do tests run `npm test` or `npm test:coverage`.

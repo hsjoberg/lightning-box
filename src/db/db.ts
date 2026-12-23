@@ -22,12 +22,14 @@ export default async function getDb(forceReopen: boolean = false) {
   return db;
 }
 
-export async function beginTransaction(db: Database) {
-  await db.run("BEGIN TRANSACTION");
-  return;
-}
+let queue: Promise<unknown> = Promise.resolve();
 
-export async function commit(db: Database) {
-  await db.run("COMMIT");
-  return;
+/**
+ * Runs `work` after every earlier call has finished. For steps that read and
+ * then write, where two requests must not interleave.
+ */
+export function oneAtATime<T>(work: () => Promise<T>): Promise<T> {
+  const result = queue.then(work, work);
+  queue = result.catch(() => undefined);
+  return result;
 }

@@ -16,7 +16,57 @@ interface ISignedMessage {
 }
 
 const SIGNED_MESSAGE_MAX_AGE_SECONDS = 30;
+// A request dated 30 seconds ahead is accepted for 61 seconds: until the
+// clock's whole second passes its timestamp by more than 30. Its entry is
+// kept a little longer than that.
+const CONSUMED_MESSAGE_KEEP_MS = (SIGNED_MESSAGE_MAX_AGE_SECONDS * 2 + 2) * 1000;
 const consumedSignedMessages = new Map<string, number>();
+let lastConsumedSweepMs = 0;
+
+// Names that could pass for the service itself. Checked at registration only.
+const RESERVED_ALIASES = new Set([
+  "abuse",
+  "account",
+  "accounts",
+  "admin",
+  "administrator",
+  "billing",
+  "bitcoin",
+  "blixt",
+  "blixtwallet",
+  "contact",
+  "customercare",
+  "donate",
+  "donation",
+  "donations",
+  "dunder",
+  "feedback",
+  "help",
+  "helpdesk",
+  "hostmaster",
+  "info",
+  "lightning",
+  "lightningbox",
+  "mail",
+  "moderator",
+  "nakamoto",
+  "noreply",
+  "official",
+  "payment",
+  "payments",
+  "postmaster",
+  "root",
+  "sales",
+  "security",
+  "service",
+  "staff",
+  "support",
+  "system",
+  "team",
+  "wallet",
+  "webmaster",
+  ...(config.reservedAliases ?? []).map((alias) => alias.toLowerCase()),
+]);
 
 const User = async function (app, { lightning, router }) {
   const db = await getDb();
@@ -194,6 +244,14 @@ const User = async function (app, { lightning, router }) {
       };
     }
 
+    if (RESERVED_ALIASES.has(alias)) {
+      response.code(400);
+      return {
+        status: "ERROR",
+        reason: `Alias ${alias} is reserved. Choose another one.`,
+      };
+    }
+
     if (await getUserByAlias(db, alias)) {
       response.code(400);
       return {
@@ -264,6 +322,12 @@ async function authenticateSignedRequest(
     return { authenticated: false, reason: "Invalid request." };
   }
 
+  // The signature is checked over one byte per character, so only ASCII has
+  // one reading. Signed messages are plain JSON with an alphanumeric name.
+  if (!/^[\x00-\x7f]*$/.test(signedRequest.message)) {
+    return { authenticated: false, reason: "Invalid request." };
+  }
+
   let signedMessage: ISignedMessage;
   try {
     const parsedMessage = JSON.parse(signedRequest.message) as unknown;
@@ -307,19 +371,21 @@ async function authenticateSignedRequest(
     .digest("hex");
   const now = Date.now();
 
-  for (const [digest, expiresAt] of consumedSignedMessages) {
-    if (expiresAt <= now) {
-      consumedSignedMessages.delete(digest);
+  // At most once a second, so many requests don't each walk the whole map.
+  // An entry is therefore judged by its own expiry below.
+  if (now - lastConsumedSweepMs >= 1000 || now < lastConsumedSweepMs) {
+    lastConsumedSweepMs = now;
+    for (const [digest, expiresAt] of consumedSignedMessages) {
+      if (expiresAt <= now) {
+        consumedSignedMessages.delete(digest);
+      }
     }
   }
 
-  if (consumedSignedMessages.has(requestDigest)) {
+  if ((consumedSignedMessages.get(requestDigest) ?? -Infinity) > now) {
     return { authenticated: false, reason: "Request has already been used." };
   }
-  consumedSignedMessages.set(
-    requestDigest,
-    now + SIGNED_MESSAGE_MAX_AGE_SECONDS * 2 * 1000,
-  );
+  consumedSignedMessages.set(requestDigest, now + CONSUMED_MESSAGE_KEEP_MS);
 
   return { authenticated: true, pubkey, signedMessage };
 }

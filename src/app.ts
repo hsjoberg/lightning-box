@@ -14,6 +14,26 @@ export default async function (options?: FastifyServerOptions) {
     trustProxy: ["127.0.0.1", "::1"],
     ...options,
   });
+  // lnd's and the database's error texts stay in the log. Only errors meant
+  // for the client (a bad request, the rate limit) keep their message.
+  app.setErrorHandler((error: any, request, reply) => {
+    const statusCode = Number(error?.statusCode);
+    if (statusCode >= 400 && statusCode < 500) {
+      reply.code(statusCode).send({
+        status: "ERROR",
+        reason: typeof error.message === "string" ? error.message : "Invalid request.",
+      });
+      return;
+    }
+
+    // The route pattern, not the URL: withdrawal URLs carry the code.
+    console.error(
+      `Error while handling ${request.method} ${request.routeOptions?.url ?? "(no route)"}`,
+      error,
+    );
+    reply.code(500).send({ status: "ERROR", reason: "Internal error." });
+  });
+
   await app.register(fastifyCors);
   await app.register(fastifyRateLimit, {
     global: true,
