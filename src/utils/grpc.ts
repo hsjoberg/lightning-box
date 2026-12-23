@@ -1,5 +1,5 @@
 import fs from "fs";
-import { Client, loadPackageDefinition, credentials, Metadata } from "@grpc/grpc-js";
+import { CallOptions, Client, loadPackageDefinition, credentials, Metadata } from "@grpc/grpc-js";
 import os from "os";
 import * as protoLoader from "@grpc/proto-loader";
 import { GrpcObject } from "@grpc/grpc-js/build/src/make-client";
@@ -16,6 +16,25 @@ export const rpcImpl = (rpc: string, client: Client) => {
     );
   };
 };
+
+/**
+ * Keepalive pings make a connection to lnd that died silently produce an
+ * error, so the streams reconnect. lnd rejects clients that ping more often
+ * than `grpc.client-ping-min-wait` (default 5s) and, by default, pings sent
+ * while no call is open.
+ */
+export const GRPC_CHANNEL_OPTIONS = {
+  "grpc.keepalive_time_ms": 60_000,
+  "grpc.keepalive_timeout_ms": 20_000,
+  "grpc.keepalive_permit_without_calls": 0,
+  // grpc-js refuses answers over 4 MB by default. ListPeers grows with the
+  // node, and peers can pad it with error messages, so use lnd's own client
+  // limit.
+  "grpc.max_receive_message_length": 200 * 1024 * 1024,
+};
+
+/** No lnd call waits longer than this unless it sets its own deadline. */
+export const DEFAULT_CALL_TIMEOUT_MS = 30_000;
 
 export const getGrpcClients = () => {
   const loaderOptions = {
@@ -52,8 +71,12 @@ export const getGrpcClients = () => {
   });
   const creds = credentials.combineChannelCredentials(sslCreds, macaroonCreds);
 
-  const lightning = new (lnrpcProto as any).Lightning(grpcServer, creds) as Client;
-  const router = new (routerProto as any).Router(grpcServer, creds) as Client;
+  const lightning = new (lnrpcProto as any).Lightning(
+    grpcServer,
+    creds,
+    GRPC_CHANNEL_OPTIONS,
+  ) as Client;
+  const router = new (routerProto as any).Router(grpcServer, creds, GRPC_CHANNEL_OPTIONS) as Client;
 
   return { lightning, router };
 };
@@ -67,13 +90,25 @@ export const grpcMakeUnaryRequest = <Response = unknown>(
   method: string,
   argument: Uint8Array,
   decoder = (data: Uint8Array) => data as any,
+  options: CallOptions = {},
 ): Promise<Response> => {
+  const callOptions: CallOptions = {
+    deadline: Date.now() + DEFAULT_CALL_TIMEOUT_MS,
+    ...options,
+  };
   return new Promise((resolve, reject) => {
-    client.makeUnaryRequest(method, grpcReqSerialize, grpcReqDeserialize, argument, (err, res) => {
-      if (err) {
-        return reject(err);
-      }
-      resolve(decoder(res));
-    });
+    client.makeUnaryRequest(
+      method,
+      grpcReqSerialize,
+      grpcReqDeserialize,
+      argument,
+      callOptions,
+      (err, res) => {
+        if (err) {
+          return reject(err);
+        }
+        resolve(decoder(res));
+      },
+    );
   });
 };

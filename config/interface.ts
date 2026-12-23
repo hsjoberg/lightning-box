@@ -38,4 +38,15 @@ export interface Config {
   // This requires users to be online at the time of the payment request.
   // Otherwise the request will immediately fail.
   disableCustodial: boolean;
+
+  // Optional. Further aliases that can't be registered, on top of the built-in
+  // list of names that could pass for the service itself (admin, support...).
+  reservedAliases?: string[];
+
+  // Optional, custodial mode only. The highest routing fee Lightning Box pays
+  // for a withdrawal, in percent of the amount. Default 0: withdrawals only go
+  // over routes without fees, such as a direct channel to the wallet.
+  // The withdrawer supplies the invoice and its route hints, so whatever is
+  // allowed here they can collect themselves on every withdrawal.
+  withdrawalMaxFeePercent?: number;
 }

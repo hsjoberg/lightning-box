@@ -14,34 +14,6 @@ export const bytesToString = (bytes: ArrayLike<number>) => {
   return String.fromCharCode.apply(null, bytes as any);
 };
 
-export function uint8ArrayToUnicodeString(ua: Uint8Array) {
-  var binstr = Array.prototype.map
-    .call(ua, function (ch) {
-      return String.fromCharCode(ch);
-    })
-    .join("");
-  var escstr = binstr.replace(/(.)/g, function (m, p) {
-    var code = p.charCodeAt(0).toString(16).toUpperCase();
-    if (code.length < 2) {
-      code = "0" + code;
-    }
-    return "%" + code;
-  });
-  return decodeURIComponent(escstr);
-}
-
-export function unicodeStringToUint8Array(s: string) {
-  var escstr = encodeURIComponent(s);
-  var binstr = escstr.replace(/%([0-9A-F]{2})/g, function (match, p1) {
-    return String.fromCharCode(("0x" + p1) as any);
-  });
-  var ua = new Uint8Array(binstr.length);
-  Array.prototype.forEach.call(binstr, function (ch, i) {
-    ua[i] = ch.charCodeAt(0);
-  });
-  return ua;
-}
-
 export const bytesToHexString = (bytes: Buffer | Uint8Array): string =>
   Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
 
