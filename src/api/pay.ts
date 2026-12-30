@@ -24,6 +24,7 @@ interface IForwardingRequest {
   pubkey: string;
   alias: string;
   expectedResponse: ForwardResponseType;
+  paymentOption?: string;
   timeout: ReturnType<typeof setTimeout>;
 }
 
@@ -125,7 +126,9 @@ const Pay = async function (app, { lightning, router }) {
         };
       }
 
-      const { amount, comment, payerData } = parseSendTextCallbackQueryParams(request.query);
+      const { amount, comment, payerData, paymentOption } = parseSendTextCallbackQueryParams(
+        request.query,
+      );
 
       // Forwarded requests go to the wallet, which enforces the limits it
       // advertised itself (minSendable, maxSendable, commentAllowed).
@@ -134,7 +137,10 @@ const Pay = async function (app, { lightning, router }) {
           amount,
           comment,
           payerdata: payerData,
+          paymentOption,
         });
+      } else if (paymentOption !== undefined && paymentOption !== "lightning") {
+        return { status: "ERROR", reason: "Unsupported paymentOption" };
       } else if (!takesCustody(user, username)) {
         return {
           status: "ERROR",
@@ -191,6 +197,7 @@ const Pay = async function (app, { lightning, router }) {
 
       return {
         pr: invoice.paymentRequest,
+        paymentOption,
         successAction: null,
         disposable: true,
       };
@@ -231,6 +238,7 @@ interface ILnUrlPayParams {
   amount: number;
   comment?: string;
   payerData?: string;
+  paymentOption?: string;
 }
 
 function parseSendTextCallbackQueryParams(params: any): ILnUrlPayParams {
@@ -257,7 +265,11 @@ function parseSendTextCallbackQueryParams(params: any): ILnUrlPayParams {
     throw new InvalidLnurlPayRequestError("Invalid payer data.");
   }
 
-  return { amount, comment, payerData };
+  const paymentOption = params.paymentOption;
+  if (paymentOption !== undefined && (typeof paymentOption !== "string" || !paymentOption)) {
+    throw new InvalidLnurlPayRequestError("Unsupported paymentOption");
+  }
+  return { amount, comment, payerData, paymentOption };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -306,6 +318,17 @@ function customMessageHandler(data: any) {
       return;
     }
 
+    // An older wallet can ignore an explicit option and return a Lightning invoice.
+    const selected = forwardingRequest.paymentOption;
+    if (
+      selected &&
+      selected !== "lightning" &&
+      answer.data.status !== "ERROR" &&
+      (answer.data.paymentOption !== selected || answer.data.pr !== undefined)
+    ) {
+      forwardingRequest.response.send({ status: "ERROR", reason: "Unsupported paymentOption" });
+      return;
+    }
     if (forwardingRequest.expectedResponse === "LNURLPAY_REQUEST1_RESPONSE") {
       forwardingRequest.response.send({
         ...answer.data,
@@ -337,13 +360,14 @@ async function forwardToWallet(
   requestedUsername: string,
   response: FastifyReply,
   requestType: ForwardRequestType,
-  data: unknown,
+  data: { amount: number; comment?: string; payerdata?: string; paymentOption?: string } | null,
 ) {
   const requestId = registerForwardingRequest(
     user,
     requestedUsername,
     response,
     `${requestType}_RESPONSE` as ForwardResponseType,
+    data?.paymentOption,
   );
   if (requestId === null) {
     response.code(429);
@@ -359,6 +383,7 @@ async function forwardToWallet(
     data,
     metadata: {
       lightningAddress: `${requestedUsername}@${config.domain}`,
+      supportsPaymentOptions: true,
     },
   };
 
@@ -391,6 +416,7 @@ function registerForwardingRequest(
   requestedUsername: string,
   response: FastifyReply,
   expectedResponse: ForwardResponseType,
+  paymentOption?: string,
   now = Date.now(),
 ): number | null {
   const pubkey = user.pubkey.toLowerCase();
@@ -423,6 +449,7 @@ function registerForwardingRequest(
     response,
     alias: requestedUsername,
     expectedResponse,
+    paymentOption,
     timeout,
   });
   return requestId;

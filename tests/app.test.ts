@@ -125,7 +125,10 @@ test("forwards the LNURL-pay request to a connected wallet and returns its answe
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
   const forwarded = JSON.parse(lndApiMock.sendCustomMessage.mock.calls.at(-1)![3]);
-  expect(forwarded).toMatchObject({ request: "LNURLPAY_REQUEST1" });
+  expect(forwarded).toMatchObject({
+    request: "LNURLPAY_REQUEST1",
+    metadata: { supportsPaymentOptions: true },
+  });
 
   lndApiMock.__customMessagesStream.emit(
     "data",
@@ -221,6 +224,42 @@ async function startForwardedRequest(url: string) {
   const forwarded = JSON.parse(lndApiMock.sendCustomMessage.mock.calls.at(-1)![3]);
   return { pending, forwarded };
 }
+
+test("forwards on-chain callbacks with unchanged payer data and rejects Lightning fallback", async () => {
+  const mock = jest.requireMock("../src/utils/lnd-api") as {
+    __customMessagesStream: NodeJS.EventEmitter;
+  };
+  const payerdata = '{ "name": "Alice" }';
+  const query = new URLSearchParams({
+    amount: "500000",
+    comment: "hi",
+    payerdata,
+    paymentOption: "onchain",
+  });
+  const destination = { status: "OK", paymentOption: "onchain", paymentDestination: "bcrt1qtest" };
+  for (const data of [destination, { pr: "lnbc1test" }]) {
+    const { pending, forwarded } = await startForwardedRequest(
+      `/lightning-address/alice/send?${query}`,
+    );
+    expect(forwarded.data).toEqual({
+      amount: 500000,
+      comment: "hi",
+      payerdata,
+      paymentOption: "onchain",
+    });
+    mock.__customMessagesStream.emit(
+      "data",
+      customMessage("02".repeat(33), {
+        id: forwarded.id,
+        request: "LNURLPAY_REQUEST2_RESPONSE",
+        data,
+      }),
+    );
+    expect((await pending).json()).toEqual(
+      data === destination ? destination : { status: "ERROR", reason: "Unsupported paymentOption" },
+    );
+  }
+});
 
 test("ignores custom messages from peers that were not asked anything", async () => {
   const lndApiMock = jest.requireMock("../src/utils/lnd-api") as {
