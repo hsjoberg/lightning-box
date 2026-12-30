@@ -98,6 +98,16 @@ afterAll(async () => {
   await app.close();
 });
 
+test("never issues a custodial invoice for an offline on-chain callback", async () => {
+  const { alias } = await newUser();
+  const response = await app.inject({
+    method: "GET",
+    url: `/lightning-address/${alias}/send?amount=500000&paymentOption=onchain`,
+  });
+  expect(response.json()).toEqual({ status: "ERROR", reason: "Unsupported paymentOption" });
+  expect(await rowsOf(alias)).toEqual([]);
+});
+
 test("pays a withdrawal once and marks its payments forwarded", async () => {
   const { alias, code } = await newUser();
   await addSettledPayment(alias, 600);

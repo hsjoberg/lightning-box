@@ -125,7 +125,9 @@ const Pay = async function (app, { lightning, router }) {
         };
       }
 
-      const { amount, comment, payerData } = parseSendTextCallbackQueryParams(request.query);
+      const { amount, comment, payerData, paymentOption } = parseSendTextCallbackQueryParams(
+        request.query,
+      );
 
       // Forwarded requests go to the wallet, which enforces the limits it
       // advertised itself (minSendable, maxSendable, commentAllowed).
@@ -134,7 +136,10 @@ const Pay = async function (app, { lightning, router }) {
           amount,
           comment,
           payerdata: payerData,
+          paymentOption,
         });
+      } else if (paymentOption !== undefined && paymentOption !== "lightning") {
+        return { status: "ERROR", reason: "Unsupported paymentOption" };
       } else if (!takesCustody(user, username)) {
         return {
           status: "ERROR",
@@ -191,6 +196,7 @@ const Pay = async function (app, { lightning, router }) {
 
       return {
         pr: invoice.paymentRequest,
+        paymentOption,
         successAction: null,
         disposable: true,
       };
@@ -231,6 +237,7 @@ interface ILnUrlPayParams {
   amount: number;
   comment?: string;
   payerData?: string;
+  paymentOption?: string;
 }
 
 function parseSendTextCallbackQueryParams(params: any): ILnUrlPayParams {
@@ -257,7 +264,11 @@ function parseSendTextCallbackQueryParams(params: any): ILnUrlPayParams {
     throw new InvalidLnurlPayRequestError("Invalid payer data.");
   }
 
-  return { amount, comment, payerData };
+  const paymentOption = params.paymentOption;
+  if (paymentOption !== undefined && (typeof paymentOption !== "string" || !paymentOption)) {
+    throw new InvalidLnurlPayRequestError("Unsupported paymentOption");
+  }
+  return { amount, comment, payerData, paymentOption };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -337,7 +348,7 @@ async function forwardToWallet(
   requestedUsername: string,
   response: FastifyReply,
   requestType: ForwardRequestType,
-  data: unknown,
+  data: { amount: number; comment?: string; payerdata?: string; paymentOption?: string } | null,
 ) {
   const requestId = registerForwardingRequest(
     user,
@@ -359,6 +370,7 @@ async function forwardToWallet(
     data,
     metadata: {
       lightningAddress: `${requestedUsername}@${config.domain}`,
+      supportsPaymentOptions: true,
     },
   };
 
