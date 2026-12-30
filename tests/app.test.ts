@@ -225,7 +225,7 @@ async function startForwardedRequest(url: string) {
   return { pending, forwarded };
 }
 
-test("forwards on-chain callbacks with unchanged payer data and rejects Lightning fallback", async () => {
+test("forwards paymentOption and payer data and passes wallet replies through unchanged", async () => {
   const mock = jest.requireMock("../src/utils/lnd-api") as {
     __customMessagesStream: NodeJS.EventEmitter;
   };
@@ -255,9 +255,7 @@ test("forwards on-chain callbacks with unchanged payer data and rejects Lightnin
         data,
       }),
     );
-    expect((await pending).json()).toEqual(
-      data === destination ? destination : { status: "ERROR", reason: "Unsupported paymentOption" },
-    );
+    expect((await pending).json()).toEqual(data);
   }
 });
 

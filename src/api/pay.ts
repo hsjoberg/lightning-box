@@ -24,7 +24,6 @@ interface IForwardingRequest {
   pubkey: string;
   alias: string;
   expectedResponse: ForwardResponseType;
-  paymentOption?: string;
   timeout: ReturnType<typeof setTimeout>;
 }
 
@@ -318,17 +317,6 @@ function customMessageHandler(data: any) {
       return;
     }
 
-    // An older wallet can ignore an explicit option and return a Lightning invoice.
-    const selected = forwardingRequest.paymentOption;
-    if (
-      selected &&
-      selected !== "lightning" &&
-      answer.data.status !== "ERROR" &&
-      (answer.data.paymentOption !== selected || answer.data.pr !== undefined)
-    ) {
-      forwardingRequest.response.send({ status: "ERROR", reason: "Unsupported paymentOption" });
-      return;
-    }
     if (forwardingRequest.expectedResponse === "LNURLPAY_REQUEST1_RESPONSE") {
       forwardingRequest.response.send({
         ...answer.data,
@@ -367,7 +355,6 @@ async function forwardToWallet(
     requestedUsername,
     response,
     `${requestType}_RESPONSE` as ForwardResponseType,
-    data?.paymentOption,
   );
   if (requestId === null) {
     response.code(429);
@@ -416,7 +403,6 @@ function registerForwardingRequest(
   requestedUsername: string,
   response: FastifyReply,
   expectedResponse: ForwardResponseType,
-  paymentOption?: string,
   now = Date.now(),
 ): number | null {
   const pubkey = user.pubkey.toLowerCase();
@@ -449,7 +435,6 @@ function registerForwardingRequest(
     response,
     alias: requestedUsername,
     expectedResponse,
-    paymentOption,
     timeout,
   });
   return requestId;
