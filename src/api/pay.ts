@@ -240,6 +240,7 @@ interface ILnUrlPayParams {
   payerData?: string;
   paymentOption?: string;
   nostr?: string;
+  // Optional NIP-57 Appendix B callback hint; not required by Blixt Wallet's Lightning Box protocol implementation.
   lnurl?: string;
 }
 
@@ -282,6 +283,7 @@ function parseSendTextCallbackQueryParams(params: any): ILnUrlPayParams {
     throw new InvalidLnurlPayRequestError("Invalid nostr zap request.");
   }
 
+  // Optional NIP-57 Appendix B query parameter; forwarded if present, but not required by Blixt Wallet's Lightning Box protocol implementation.
   const lnurl = params.lnurl;
   if (
     lnurl !== undefined &&
