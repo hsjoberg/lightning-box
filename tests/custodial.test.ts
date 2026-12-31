@@ -108,6 +108,20 @@ test("never issues a custodial invoice for an offline on-chain callback", async 
   expect(await rowsOf(alias)).toEqual([]);
 });
 
+test("never issues a custodial invoice for an offline NIP-57 zap callback", async () => {
+  const { alias } = await newUser();
+  const nostr = encodeURIComponent(JSON.stringify({ kind: 9734, content: "Zap!", tags: [] }));
+  const response = await app.inject({
+    method: "GET",
+    url: `/lightning-address/${alias}/send?amount=21000&nostr=${nostr}`,
+  });
+  expect(response.json()).toEqual({
+    status: "ERROR",
+    reason: `It's not possible to pay ${alias}@example.com at this time.`,
+  });
+  expect(await rowsOf(alias)).toEqual([]);
+});
+
 test("pays a withdrawal once and marks its payments forwarded", async () => {
   const { alias, code } = await newUser();
   await addSettledPayment(alias, 600);
