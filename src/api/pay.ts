@@ -38,6 +38,9 @@ const LnurlPayRequestLNP2PType = 32768 + 691;
 const MIN_SENDABLE_MSAT = 1 * MSAT;
 const MAX_SENDABLE_MSAT = 1_000_000 * MSAT;
 const MAX_COMMENT_LENGTH = 144;
+// Keep forwarded NIP-57 zap request payloads safely below the 65 KB LNP2P custom message limit.
+const MAX_NOSTR_ZAP_REQUEST_BYTES = 16_384;
+const MAX_LNURL_PARAM_BYTES = 2048;
 
 const FORWARDING_TIMEOUT_MS = 30 * 1000;
 // Limits per recipient. Each forwarded callback makes the wallet, usually a
@@ -125,9 +128,8 @@ const Pay = async function (app, { lightning, router }) {
         };
       }
 
-      const { amount, comment, payerData, paymentOption } = parseSendTextCallbackQueryParams(
-        request.query,
-      );
+      const { amount, comment, payerData, paymentOption, nostr, lnurl } =
+        parseSendTextCallbackQueryParams(request.query);
 
       // Forwarded requests go to the wallet, which enforces the limits it
       // advertised itself (minSendable, maxSendable, commentAllowed).
@@ -137,14 +139,13 @@ const Pay = async function (app, { lightning, router }) {
           comment,
           payerdata: payerData,
           paymentOption,
+          nostr,
+          lnurl,
         });
       } else if (paymentOption !== undefined && paymentOption !== "lightning") {
         return { status: "ERROR", reason: "Unsupported paymentOption" };
-      } else if (!takesCustody(user, username)) {
-        return {
-          status: "ERROR",
-          reason: `It's not possible to pay ${username}@${config.domain} at this time.`,
-        };
+      } else if (nostr !== undefined || !takesCustody(user, username)) {
+        return unavailable(username);
       }
 
       // Lightning Box takes this payment itself, so its own limits apply.
@@ -238,6 +239,8 @@ interface ILnUrlPayParams {
   comment?: string;
   payerData?: string;
   paymentOption?: string;
+  nostr?: string;
+  lnurl?: string;
 }
 
 function parseSendTextCallbackQueryParams(params: any): ILnUrlPayParams {
@@ -268,7 +271,28 @@ function parseSendTextCallbackQueryParams(params: any): ILnUrlPayParams {
   if (paymentOption !== undefined && (typeof paymentOption !== "string" || !paymentOption)) {
     throw new InvalidLnurlPayRequestError("Unsupported paymentOption");
   }
-  return { amount, comment, payerData, paymentOption };
+
+  const nostr = params.nostr;
+  if (
+    nostr !== undefined &&
+    (typeof nostr !== "string" ||
+      nostr.length === 0 ||
+      Buffer.byteLength(nostr, "utf8") > MAX_NOSTR_ZAP_REQUEST_BYTES)
+  ) {
+    throw new InvalidLnurlPayRequestError("Invalid nostr zap request.");
+  }
+
+  const lnurl = params.lnurl;
+  if (
+    lnurl !== undefined &&
+    (typeof lnurl !== "string" ||
+      lnurl.length === 0 ||
+      Buffer.byteLength(lnurl, "utf8") > MAX_LNURL_PARAM_BYTES)
+  ) {
+    throw new InvalidLnurlPayRequestError("Invalid lnurl.");
+  }
+
+  return { amount, comment, payerData, paymentOption, nostr, lnurl };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -348,7 +372,14 @@ async function forwardToWallet(
   requestedUsername: string,
   response: FastifyReply,
   requestType: ForwardRequestType,
-  data: { amount: number; comment?: string; payerdata?: string; paymentOption?: string } | null,
+  data: {
+    amount: number;
+    comment?: string;
+    payerdata?: string;
+    paymentOption?: string;
+    nostr?: string;
+    lnurl?: string;
+  } | null,
 ) {
   const requestId = registerForwardingRequest(
     user,

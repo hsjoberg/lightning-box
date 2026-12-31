@@ -259,6 +259,93 @@ test("forwards paymentOption and payer data and passes wallet replies through un
   }
 });
 
+test("forwards NIP-57 nostr zap metadata and callback parameters to connected wallets", async () => {
+  const mock = jest.requireMock("../src/utils/lnd-api") as {
+    __customMessagesStream: NodeJS.EventEmitter;
+  };
+  const nostrPubkey = "ab".repeat(32);
+
+  // Step 1: wallet advertises allowsNostr + nostrPubkey
+  const step1 = await startForwardedRequest("/.well-known/lnurlp/alice");
+  mock.__customMessagesStream.emit(
+    "data",
+    customMessage("02".repeat(33), {
+      id: step1.forwarded.id,
+      request: "LNURLPAY_REQUEST1_RESPONSE",
+      data: {
+        tag: "payRequest",
+        minSendable: 1000,
+        maxSendable: 100_000_000,
+        allowsNostr: true,
+        nostrPubkey,
+      },
+    }),
+  );
+  const metaResponse = await step1.pending;
+  expect(metaResponse.statusCode).toBe(200);
+  expect(metaResponse.json()).toEqual({
+    tag: "payRequest",
+    minSendable: 1000,
+    maxSendable: 100_000_000,
+    allowsNostr: true,
+    nostrPubkey,
+    callback: "https://example.com/lightning-address/alice/send",
+  });
+
+  // Step 2: nostr + lnurl query params are forwarded verbatim to the wallet
+  const nostr = JSON.stringify({
+    kind: 9734,
+    content: "Zap!",
+    tags: [["p", nostrPubkey], ["amount", "21000"]],
+  });
+  const lnurl = "lnurl1dp68gurn8ghj7um5v93kketj9ehx2amn9uh8wetvdskkkmn0wahz7mrww4excup0dajx2mrv92x9xp";
+  const query = new URLSearchParams({
+    amount: "21000",
+    nostr,
+    lnurl,
+  });
+  const step2 = await startForwardedRequest(`/lightning-address/alice/send?${query}`);
+  expect(step2.forwarded.data).toEqual({
+    amount: 21000,
+    nostr,
+    lnurl,
+  });
+  mock.__customMessagesStream.emit(
+    "data",
+    customMessage("02".repeat(33), {
+      id: step2.forwarded.id,
+      request: "LNURLPAY_REQUEST2_RESPONSE",
+      data: { pr: "lnbc210n1zapinvoice", routes: [] },
+    }),
+  );
+  const invoiceResponse = await step2.pending;
+  expect(invoiceResponse.statusCode).toBe(200);
+  expect(invoiceResponse.json()).toEqual({ pr: "lnbc210n1zapinvoice", routes: [] });
+});
+
+test("rejects empty or oversized NIP-57 nostr and lnurl parameters", async () => {
+  const emptyNostr = await app.inject({
+    method: "GET",
+    url: "/lightning-address/alice/send?amount=21000&nostr=",
+  });
+  expect(emptyNostr.statusCode).toBe(400);
+  expect(emptyNostr.json()).toEqual({ status: "ERROR", reason: "Invalid nostr zap request." });
+
+  const oversizedNostr = await app.inject({
+    method: "GET",
+    url: `/lightning-address/alice/send?amount=21000&nostr=${"a".repeat(16_385)}`,
+  });
+  expect(oversizedNostr.statusCode).toBe(400);
+  expect(oversizedNostr.json()).toEqual({ status: "ERROR", reason: "Invalid nostr zap request." });
+
+  const emptyLnurl = await app.inject({
+    method: "GET",
+    url: "/lightning-address/alice/send?amount=21000&lnurl=",
+  });
+  expect(emptyLnurl.statusCode).toBe(400);
+  expect(emptyLnurl.json()).toEqual({ status: "ERROR", reason: "Invalid lnurl." });
+});
+
 test("ignores custom messages from peers that were not asked anything", async () => {
   const lndApiMock = jest.requireMock("../src/utils/lnd-api") as {
     __customMessagesStream: NodeJS.EventEmitter;
